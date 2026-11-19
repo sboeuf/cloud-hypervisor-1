@@ -7,7 +7,7 @@ use std::ops::Deref;
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::{fmt, io, result};
+use std::{fmt, io, process, result};
 
 use anyhow::anyhow;
 use event_monitor::event;
@@ -16,11 +16,12 @@ use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use virtio_queue::{DescriptorChain, Queue, QueueT};
+use vm_allocator::{GuestMemoryNotification, GuestRegion};
 use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
 use vm_device::interrupt::{InterruptRemapping, MsiIrqSourceConfig};
 use vm_memory::{
     Address, ByteValued, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend,
-    GuestMemoryError,
+    GuestMemoryError, GuestMemoryRegion,
 };
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vm_virtio::{AccessPlatform, AccessType};
@@ -1215,6 +1216,86 @@ pub struct IommuMapping {
     // are in bypass mode.
     bypass: AtomicBool,
     msi_iova_space: (u64, u64),
+}
+
+impl IommuMapping {
+    fn restore_mappings(
+        &self,
+        external: &mut ExternalMappings,
+        gpa: u64,
+        size: u64,
+    ) -> Result<(), MappingError> {
+        let end = gpa.checked_add(size).unwrap();
+        let endpoints = self.endpoints.read().unwrap();
+        let domains = self.domains.read().unwrap();
+        for (&endpoint, domain_id) in endpoints.iter() {
+            if let Some(domain) = domains.get(domain_id) {
+                for (&iova, entry) in &domain.mappings {
+                    if entry.gpa < end
+                        && inclusive_end(entry.gpa, entry.size).is_some_and(|last| last >= gpa)
+                    {
+                        external
+                            .map(endpoint, iova, entry.gpa, entry.size)
+                            .map_err(|source| MappingError::DmaMapping { endpoint, source })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl GuestMemoryNotification for IommuMapping {
+    fn region_added(&self, region: &Arc<GuestRegion>) {
+        self.range_added(region.start_addr(), region.len());
+    }
+
+    fn region_removed(&self, region: &Arc<GuestRegion>) {
+        self.range_removed(region.start_addr(), region.len());
+    }
+
+    fn range_removed(&self, gpa: GuestAddress, size: u64) {
+        let mut external = self.ext_mapping.lock().unwrap();
+        if let Err(e) = external.set_range(gpa.raw_value(), size, false) {
+            error!("Failed to revoke DMA backing: {e:?}");
+            process::exit(1);
+        }
+        let end = gpa.raw_value() + size;
+        let entries: Vec<_> = external
+            .installed
+            .iter()
+            .flat_map(|(&endpoint, installed)| {
+                installed
+                    .iter()
+                    .filter(|(_, entry)| {
+                        entry.gpa < end && entry.gpa + entry.size > gpa.raw_value()
+                    })
+                    .map(move |(&iova, entry)| (endpoint, iova, entry.size))
+            })
+            .collect();
+        for (endpoint, iova, length) in entries {
+            if let Err(e) = external.unmap(endpoint, iova, length) {
+                error!("Failed to unmap DMA for endpoint {endpoint:#x}: {e:?}");
+                process::exit(1);
+            }
+        }
+        if let Err(e) = self.restore_mappings(&mut external, gpa.raw_value(), size) {
+            error!("Failed to restore DMA backing: {e:?}");
+            process::exit(1);
+        }
+    }
+
+    fn range_added(&self, gpa: GuestAddress, size: u64) {
+        let mut external = self.ext_mapping.lock().unwrap();
+        if let Err(e) = external.set_range(gpa.raw_value(), size, true) {
+            error!("Failed to restore DMA backing: {e:?}");
+            process::exit(1);
+        }
+        if let Err(e) = self.restore_mappings(&mut external, gpa.raw_value(), size) {
+            error!("Failed to restore DMA backing: {e:?}");
+            process::exit(1);
+        }
+    }
 }
 
 impl fmt::Debug for IommuMapping {
