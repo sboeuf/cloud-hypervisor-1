@@ -105,6 +105,8 @@ pub enum ActivateError {
     ActivateVdpa(#[source] vdpa::Error),
     #[error("Failed to create TimerFd")]
     CreateTimerFd(#[source] ErrnoError),
+    #[error("Failed to restore DMA mappings")]
+    GuestMemoryNotification(#[source] iommu::MappingError),
 }
 
 pub type ActivateResult = result::Result<(), ActivateError>;
