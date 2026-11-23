@@ -416,6 +416,12 @@ pub trait GuestMemoryNotification: Send + Sync {
 
     /// Called after a region is removed.
     fn region_removed(&self, region: &Arc<GuestRegion>);
+
+    /// Called when backing in an existing region becomes available.
+    fn range_added(&self, _gpa: GuestAddress, _size: GuestUsize) {}
+
+    /// Called before backing in an existing region is discarded.
+    fn range_removed(&self, _gpa: GuestAddress, _size: GuestUsize) {}
 }
 
 /// A wrapper for mutable set of guest memory ranges
@@ -437,6 +443,32 @@ impl GuestMemory {
     /// Registers a notifier for future region changes.
     pub fn add_notifier(&self, notifier: Weak<dyn GuestMemoryNotification>) {
         self.notifiers.lock().unwrap().push(notifier);
+    }
+
+    /// Notify subscribers synchronously that a range has available backing.
+    pub fn add_range(&self, gpa: GuestAddress, size: GuestUsize) {
+        let active: Vec<_>;
+        {
+            let mut notifiers = self.notifiers.lock().unwrap();
+            notifiers.retain(|weak| weak.strong_count() != 0);
+            active = notifiers.iter().filter_map(Weak::upgrade).collect();
+            for notifier in &active {
+                notifier.range_added(gpa, size);
+            }
+        }
+    }
+
+    /// Revoke subscriber access to a range before discarding its backing.
+    pub fn remove_range(&self, gpa: GuestAddress, size: GuestUsize) {
+        let active: Vec<_>;
+        {
+            let mut notifiers = self.notifiers.lock().unwrap();
+            notifiers.retain(|weak| weak.strong_count() != 0);
+            active = notifiers.iter().filter_map(Weak::upgrade).collect();
+            for notifier in &active {
+                notifier.range_removed(gpa, size);
+            }
+        }
     }
 
     /// Adds a region. Overlapping regions will be rejected.
