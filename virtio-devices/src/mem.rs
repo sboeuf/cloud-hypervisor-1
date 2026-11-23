@@ -520,16 +520,6 @@ impl MemEpollHandler {
             return VIRTIO_MEM_RESP_ERROR;
         }
 
-        if !plug && let Err(e) = self.discard_memory_range(offset, size) {
-            error!("failed discarding memory range: {e:?}");
-            return VIRTIO_MEM_RESP_ERROR;
-        }
-
-        self.blocks_state
-            .lock()
-            .unwrap()
-            .set_range(first_block_index, nb_blocks as usize, plug);
-
         let handlers: Vec<_> = self
             .dma_mapping_handlers
             .lock()
@@ -550,11 +540,13 @@ impl MemEpollHandler {
                     }
                 }
 
+                self.mem.add_range(GuestAddress(gpa), config.block_size);
                 gpa += config.block_size;
             }
 
             config.plugged_size += size;
         } else {
+            self.mem.remove_range(GuestAddress(addr), size);
             for handler in &handlers {
                 if let Err(e) = handler.unmap(addr, size) {
                     error!("Failed DMA unmapping addr 0x{addr:x} size 0x{size:x}: {e:?}");
@@ -562,18 +554,25 @@ impl MemEpollHandler {
                 }
             }
 
+            if let Err(e) = self.discard_memory_range(offset, size) {
+                error!("Failed discarding memory range: {e}");
+                return VIRTIO_MEM_RESP_ERROR;
+            }
             config.plugged_size -= size;
         }
+
+        self.blocks_state
+            .lock()
+            .unwrap()
+            .set_range(first_block_index, nb_blocks as usize, plug);
 
         VIRTIO_MEM_RESP_ACK
     }
 
     fn unplug_all(&mut self) -> u16 {
         let mut config = self.config.lock().unwrap();
-        if let Err(e) = self.discard_memory_range(0, config.region_size) {
-            error!("failed discarding memory range: {e:?}");
-            return VIRTIO_MEM_RESP_ERROR;
-        }
+        self.mem
+            .remove_range(GuestAddress(config.addr), config.region_size);
 
         // Remaining plugged blocks are unmapped.
         if config.plugged_size > 0 {
@@ -598,6 +597,11 @@ impl MemEpollHandler {
                     }
                 }
             }
+        }
+
+        if let Err(e) = self.discard_memory_range(0, config.region_size) {
+            error!("Failed discarding memory range: {e}");
+            return VIRTIO_MEM_RESP_ERROR;
         }
 
         self.blocks_state.lock().unwrap().set_range(
@@ -840,6 +844,19 @@ impl Mem {
             blocks_state,
             exit_evt,
         })
+    }
+
+    pub fn notify_memory_ranges(&self, memory: &GuestMemory) {
+        let config = self.config.lock().unwrap();
+        memory.remove_range(GuestAddress(config.addr), config.region_size);
+        for (index, plugged) in self.blocks_state.lock().unwrap().inner().iter().enumerate() {
+            if *plugged {
+                memory.add_range(
+                    GuestAddress(config.addr + index as u64 * config.block_size),
+                    config.block_size,
+                );
+            }
+        }
     }
 
     pub fn plugged_size(&self) -> u64 {

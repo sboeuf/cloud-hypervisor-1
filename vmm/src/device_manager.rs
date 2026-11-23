@@ -1791,7 +1791,13 @@ impl DeviceManager {
             .map_err(DeviceManagerError::CreateVirtioIommu)?;
             let device = Arc::new(Mutex::new(device));
             self.iommu_device = Some(Arc::clone(&device));
+            let memory = self.memory_manager.lock().unwrap().guest_memory();
+            let notifier = Arc::downgrade(&mapping);
+            memory.add_notifier(notifier);
             self.iommu_mapping = Some(mapping);
+            for mem in &self.virtio_mem_devices {
+                mem.lock().unwrap().notify_memory_ranges(&memory);
+            }
 
             // Fill the device tree with a new node. In case of restore, we
             // know there is nothing to do, so we can simply override the
